@@ -16,6 +16,7 @@ Devuelve ÚNICAMENTE un JSON array (sin texto adicional, sin markdown, sin backt
 [{"fecha":"YYYY-MM-DD","descripcion":"NOMBRE DEL COMERCIO O CONCEPTO","monto":123.45,"cuota_actual":null,"cuota_total":null}]
 
 Si es un estado de cuenta de TARJETA DE CRÉDITO (una sola columna de importe):
+- ANTES de los movimientos, agrega como PRIMER elemento del array un objeto con el saldo del estado de cuenta, con esta forma exacta: {"saldo":{"fecha_corte":"YYYY-MM-DD","saldo_deudor_total":0.00,"pago_no_intereses":0.00,"saldo_cargos_meses":0.00,"fecha_limite":"YYYY-MM-DD"}}. Se lee de la primera página: "Fecha de corte", "Saldo deudor total" (en el recuadro "Nivel de uso de tu tarjeta"; es la suma del pago para no generar intereses más lo pendiente a meses), "Pago para no generar intereses", "Saldo cargos a meses" y "Fecha límite de pago". Si el estado no trae "Saldo deudor total" (ej. American Express), usa en saldo_deudor_total la suma de "Saldo a pagar" + "Saldo pendiente de planes de pagos diferidos y meses sin intereses", y pon el "Saldo a pagar" en pago_no_intereses. Si algún dato no aparece, pon null en ese campo; si no encuentras el saldo_deudor_total o la fecha_corte, omite el objeto "saldo" por completo. Las cifras salen tal cual del documento, no las calcules ni las estimes. Este objeto NO es un movimiento.
 - Incluye SOLO cargos/compras reales (gasto). NO incluyas pagos que el usuario le hizo a la tarjeta (ej. "PAGO POR TRANSFERENCIA", "PAGO RECIBIDO", "PAGO DE NÓMINA").
 - Si encuentras un cargo reembolsado/regresado por el comercio (un crédito que NO es un pago a la tarjeta), inclúyelo con monto NEGATIVO y agrega " (reembolso/cargo regresado)" al final de la descripción.
 - Si el movimiento es parte de una compra a meses sin intereses (MSI) y el estado de cuenta indica el número de pago (ej. "09 DE 12"), llena cuota_actual y cuota_total; si no aplica, déjalos en null.
@@ -112,7 +113,13 @@ module.exports = async (req, res) => {
       return;
     }
 
-    res.status(200).json({ rows, truncated });
+    // El saldo del estado de cuenta (si lo hay) viene como {"saldo":{...}} entre los elementos;
+    // se separa de los movimientos para que el cliente no lo confunda con un renglón.
+    const saldoItem = rows.find(r => r && typeof r === 'object' && r.saldo && typeof r.saldo === 'object');
+    const saldo = saldoItem ? saldoItem.saldo : null;
+    rows = rows.filter(r => r && typeof r === 'object' && !r.saldo);
+
+    res.status(200).json({ rows, saldo, truncated });
   } catch (err) {
     res.status(500).json({ error: err.message || 'Error inesperado' });
   }

@@ -192,6 +192,8 @@ let state = {
   currentView: 'dashboard',
   previewRows: [],     // parsed-but-unconfirmed rows from a PDF upload
   previewBank: null,
+  previewSaldo: null,  // saldo leído del estado de cuenta en vista previa: {fechaCorte, saldoTotal, pagoNoIntereses, saldoMeses, fechaLimite}
+  saldos: [],          // estado_cuenta_saldo: un renglón por tarjeta y fecha de corte
   previewStatus: '',   // status/progress text while parsing
   previewDebugText: null, // raw extracted text, shown when parsing finds 0 rows
   pendingNewCards: [],  // cards suggested from a PDF, not yet saved to the DB
@@ -264,12 +266,14 @@ async function ensureDefaults(){
 
 /* ---------- Data loading ---------- */
 async function loadAll(){
-  const [{data:cards}, {data:cats}, {data:tx}, {data:reviewed}] = await Promise.all([
+  const [{data:cards}, {data:cats}, {data:tx}, {data:reviewed}, {data:saldos}] = await Promise.all([
     sb.from('tarjetas').select('*').order('nombre'),
     sb.from('categorias').select('*').order('nombre'),
     sb.from('movimientos').select('*').order('fecha', {ascending:false}),
     sb.from('tarjeta_mes_revisado').select('*'),
+    sb.from('estado_cuenta_saldo').select('*').order('fecha_corte', {ascending:false}),
   ]);
+  state.saldos = saldos || [];
   state.cards = cards || [];
   state.categories = cats || [];
   state.transactions = (tx || []).map(t => {
@@ -873,11 +877,61 @@ function parseInvexCreditText(rawText){
   return results;
 }
 
+/* ---------- Saldo del estado de cuenta (para "Deuda por tarjeta") ----------
+   Cada parseSaldo(text) devuelve {fechaCorte:'YYYY-MM-DD', saldoTotal, pagoNoIntereses,
+   saldoMeses, fechaLimite} o null si no encuentra el saldo. saldoTotal = lo que debes
+   al corte INCLUYENDO lo que falta de las compras a meses. */
+const MES_ABBR_IDX = {ene:0,feb:1,mar:2,abr:3,may:4,jun:5,jul:6,ago:7,sep:8,oct:9,nov:10,dic:11};
+function abbrDateToIso(dd, mon, yyyy){
+  const idx = MES_ABBR_IDX[String(mon).toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g,'').slice(0,3)];
+  if(idx === undefined) return null;
+  return `${yyyy}-${String(idx+1).padStart(2,'0')}-${String(parseInt(dd,10)).padStart(2,'0')}`;
+}
+function moneyToNum(s){ const n = parseFloat(String(s).replace(/,/g,'')); return isNaN(n) ? null : n; }
+
+function parseSaldoAmex(rawText){
+  const pagar = rawText.match(/Saldo a Pagar:?\s*\$?\s*([\d,]+\.\d{2})/i);
+  if(!pagar) return null;
+  const meses = rawText.match(/Saldo Pendiente de Planes de Pagos Diferidos y de Meses sin Intereses:?\s*\$?\s*([\d,]+\.\d{2})/i);
+  const corte = rawText.match(/(\d{2})-([A-Za-zé]{3,4})-(\d{4})/); // primera fecha del documento = fecha de corte
+  const pagarN = moneyToNum(pagar[1]);
+  const mesesN = meses ? moneyToNum(meses[1]) : 0;
+  const fechaCorte = corte ? abbrDateToIso(corte[1], corte[2], corte[3]) : null;
+  if(pagarN === null || !fechaCorte) return null;
+  return { fechaCorte, saldoTotal: Math.round((pagarN + mesesN)*100)/100, pagoNoIntereses: pagarN, saldoMeses: mesesN, fechaLimite: null };
+}
+
+// Invex y Santander crédito comparten el formato estándar CNBV: "Saldo deudor total",
+// "Pago para no generar intereses", "Saldo cargos a meses".
+function parseSaldoCnbv(rawText){
+  const grab = re => { const m = rawText.match(re); return m ? moneyToNum(m[1]) : null; };
+  const pagoNoIntereses = grab(/Pago para no generar intereses[\s\S]{0,200}?\$\s*([\d,]+\.\d{2})/i);
+  const saldoMeses = grab(/Saldo cargos a meses:?[\s\S]{0,200}?\$\s*([\d,]+\.\d{2})/i);
+  const printed = grab(/Saldo deudor total[\s\S]{0,250}?\$\s*([\d,]+\.\d{2})/i);
+  // Por definición del banco: saldo deudor total = pago para no generar intereses + saldo a meses.
+  // Si ambas partes se leyeron, la suma manda (el texto extraído del PDF a veces separa el
+  // monto de su etiqueta); si no, se usa el número impreso.
+  let saldoTotal = printed;
+  if(pagoNoIntereses !== null && saldoMeses !== null){
+    const sum = Math.round((pagoNoIntereses + saldoMeses) * 100) / 100;
+    if(printed === null || Math.abs(printed - sum) > 0.5) saldoTotal = sum;
+  }
+  if(saldoTotal === null) return null;
+  const corte = rawText.match(/Fecha de Corte:?\s*(\d{2})-([A-Za-zé]{3})-(\d{4})/i);
+  const fechaCorte = corte ? abbrDateToIso(corte[1], corte[2], corte[3]) : null;
+  if(!fechaCorte) return null;
+  const limite = rawText.match(/Fecha l[ií]mite de pago[\s\S]{0,100}?(\d{1,2})-([A-Za-zé]{3})-(\d{4})/i);
+  return {
+    fechaCorte, saldoTotal, pagoNoIntereses, saldoMeses,
+    fechaLimite: limite ? abbrDateToIso(limite[1], limite[2], limite[3]) : null,
+  };
+}
+
 const BANK_PARSERS = [
-  { name: 'American Express', detect: t => /AMERICAN\s*EXPRESS/i.test(t), parse: parseAmexText, detectCard: detectAmexCardName },
-  { name: 'Santander (tarjeta de crédito)', detect: t => /Santander/i.test(t) && /N[uú]mero de tarjeta/i.test(t), parse: parseSantanderCreditText, detectCard: detectSantanderCard },
+  { name: 'American Express', detect: t => /AMERICAN\s*EXPRESS/i.test(t), parse: parseAmexText, detectCard: detectAmexCardName, parseSaldo: parseSaldoAmex },
+  { name: 'Santander (tarjeta de crédito)', detect: t => /Santander/i.test(t) && /N[uú]mero de tarjeta/i.test(t), parse: parseSantanderCreditText, detectCard: detectSantanderCard, parseSaldo: parseSaldoCnbv },
   { name: 'Santander (cuenta de débito)', detect: t => /Santander/i.test(t) && /SALDO FINAL DEL PER[IÍ]ODO ANTERIOR/i.test(t) && !/N[uú]mero de tarjeta/i.test(t), parse: parseSantanderChecking, detectCard: () => 'Santander Débito', noCategoryGuess: true },
-  { name: 'Invex', detect: t => /INVEX/i.test(t) && /N[uú]mero de la tarjeta/i.test(t), parse: parseInvexCreditText, detectCard: detectInvexCard },
+  { name: 'Invex', detect: t => /INVEX/i.test(t) && /N[uú]mero de la tarjeta/i.test(t), parse: parseInvexCreditText, detectCard: detectInvexCard, parseSaldo: parseSaldoCnbv },
   // Próximo banco: sube un PDF de ejemplo al chat y se agrega aquí un parser nuevo.
 ];
 
@@ -888,6 +942,7 @@ function isPdfPasswordError(err){
 async function handlePdfUpload(file){
   state.previewStatus = 'Leyendo PDF...';
   state.previewDebugText = null;
+  state.previewSaldo = null;
   renderImport();
   let password = null;
   try{
@@ -918,6 +973,7 @@ async function handlePdfUpload(file){
       return;
     }
     state.previewBank = bankParser.name;
+    state.previewSaldo = bankParser.parseSaldo ? bankParser.parseSaldo(text) : null;
     const parsed = bankParser.parse(text);
     if(parsed.length === 0){
       state.previewDebugText = text;
@@ -985,6 +1041,16 @@ async function handlePdfUpload(file){
 // un endpoint serverless (/api/parse-pdf) que a su vez llama a la API de
 // Claude para leerlo y devolver los movimientos en JSON. Así ya no hace
 // falta pegar el PDF en el chat — el propio sistema lo procesa.
+function normalizeAiSaldo(s){
+  if(!s || typeof s !== 'object') return null;
+  const num = v => (typeof v === 'number' && !isNaN(v)) ? v : null;
+  const iso = v => (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v)) ? v : null;
+  const saldoTotal = num(s.saldo_deudor_total);
+  const fechaCorte = iso(s.fecha_corte);
+  if(saldoTotal === null || !fechaCorte) return null;
+  return { fechaCorte, saldoTotal, pagoNoIntereses: num(s.pago_no_intereses), saldoMeses: num(s.saldo_cargos_meses), fechaLimite: iso(s.fecha_limite) };
+}
+
 async function handleAiPdfExtract(file, password){
   state.previewDebugText = state.previewDebugText || null; // conserva el debug si ya se seteó antes de llamar
   state.previewStatus = 'Este PDF no tiene capa de texto o es de un banco sin parser rápido — convirtiendo páginas a imagen y leyendo con IA (puede tardar 20-40s)...';
@@ -1019,6 +1085,7 @@ async function handleAiPdfExtract(file, password){
     }
 
     state.previewBank = 'IA (Claude) — revisa cada renglón con cuidado';
+    state.previewSaldo = normalizeAiSaldo(data.saldo);
     state.previewDebugText = null;
     state.pendingNewCards = [];
     const existingKeys = new Map();
@@ -1054,15 +1121,19 @@ async function handleAiPdfExtract(file, password){
 
 async function confirmPreviewImport(){
   const rows = state.previewRows.filter(r=>r.include);
-  if(rows.length === 0){ showToast('No hay filas seleccionadas'); return; }
-  const missingCard = rows.filter(r=>!r.card);
+  const saldo = state.previewSaldo;
+  if(rows.length === 0 && !saldo){ showToast('No hay filas seleccionadas'); return; }
+  // Si no hay filas marcadas pero sí saldo detectado, solo se guarda el saldo
+  // (útil al resubir un estado de cuenta viejo cuyos movimientos ya estaban importados).
+  const cardRows = rows.length ? rows : state.previewRows;
+  const missingCard = cardRows.filter(r=>!r.card);
   if(missingCard.length > 0){
     showToast(`Falta elegir tarjeta en ${missingCard.length} fila(s) — usa "Aplicar tarjeta a todas las filas" o elige una por una`);
     return;
   }
 
   // Crear tarjetas pendientes que realmente se vayan a usar, justo ahora — no antes.
-  const usedPendingIds = new Set(rows.map(r=>r.card));
+  const usedPendingIds = new Set(cardRows.map(r=>r.card));
   const idMap = {};
   for(const pending of state.pendingNewCards){
     if(!usedPendingIds.has(pending.id)) continue;
@@ -1073,21 +1144,38 @@ async function confirmPreviewImport(){
   }
 
   const batchId = crypto.randomUUID(); // permite deshacer este import completo después, si algo salió mal
-  const inserts = rows.map(r => ({
-    fecha: r.fecha, descripcion: r.descripcion, monto: r.monto,
-    tarjeta_id: idMap[r.card] || r.card, categoria_id: r.category || null,
-    cuota_actual: r.cuotaActual || null, cuota_total: r.cuotaTotal || null,
-    import_batch_id: batchId,
-  }));
-  const { error } = await sb.from('movimientos').insert(inserts);
-  if(error){ showToast('Error: '+error.message); return; }
+  if(rows.length > 0){
+    const inserts = rows.map(r => ({
+      fecha: r.fecha, descripcion: r.descripcion, monto: r.monto,
+      tarjeta_id: idMap[r.card] || r.card, categoria_id: r.category || null,
+      cuota_actual: r.cuotaActual || null, cuota_total: r.cuotaTotal || null,
+      import_batch_id: batchId,
+    }));
+    const { error } = await sb.from('movimientos').insert(inserts);
+    if(error){ showToast('Error: '+error.message); return; }
+  }
+
+  // Saldo del estado de cuenta → alimenta "Deuda por tarjeta" en el Panel
+  let saldoMsg = '';
+  if(saldo){
+    const counts = {};
+    cardRows.forEach(r => { const id = idMap[r.card] || r.card; counts[id] = (counts[id]||0) + 1; });
+    const saldoCard = Object.entries(counts).sort((a,b)=>b[1]-a[1])[0][0];
+    const { error: sErr } = await sb.from('estado_cuenta_saldo').upsert({
+      tarjeta_id: saldoCard, fecha_corte: saldo.fechaCorte, saldo_total: saldo.saldoTotal,
+      pago_no_intereses: saldo.pagoNoIntereses, saldo_meses: saldo.saldoMeses, fecha_limite: saldo.fechaLimite,
+    }, { onConflict: 'tarjeta_id,fecha_corte' });
+    saldoMsg = sErr ? ` · ⚠️ no se pudo guardar el saldo: ${sErr.message}` : ` · saldo al corte ${saldo.fechaCorte} guardado`;
+  }
+
   let retroTotal = 0;
   for(const r of rows){ retroTotal += (await learnCategory(r.category, r.descripcion)) || 0; }
-  showToast(`${rows.length} movimientos importados` + (retroTotal ? ` · +${retroTotal} anterior(es) recategorizado(s) también` : ''));
+  showToast((rows.length ? `${rows.length} movimientos importados` : 'Sin movimientos nuevos') + (retroTotal ? ` · +${retroTotal} anterior(es) recategorizado(s) también` : '') + saldoMsg);
   state.previewRows = [];
   state.previewBank = null;
+  state.previewSaldo = null;
   state.pendingNewCards = [];
-  state.lastImportBatch = { id: batchId, count: rows.length };
+  if(rows.length > 0) state.lastImportBatch = { id: batchId, count: rows.length };
   await loadAll();
   renderMonthStrip();
   renderImport();
@@ -1151,6 +1239,58 @@ function renderMonthStrip(){
 }
 
 /* ---------- Dashboard ---------- */
+// Deuda por tarjeta: sale del saldo de cada estado de cuenta importado (no se calcula
+// a partir de los movimientos). Se toma el estado de cuenta más reciente de cada tarjeta.
+function renderDebtCard(){
+  const creditCards = state.cards.filter(c => !/d[eé]bito/i.test(c.nombre));
+  if(creditCards.length === 0) return '';
+  const today = new Date();
+  const rows = creditCards.map(c => {
+    const latest = state.saldos.find(s => s.tarjeta_id === c.id) || null; // state.saldos viene ordenado por fecha_corte desc
+    const dias = latest ? Math.floor((today - new Date(latest.fecha_corte + 'T00:00:00')) / 86400000) : null;
+    return { card: c, latest, dias };
+  });
+  const withSaldo = rows.filter(r => r.latest);
+  if(withSaldo.length === 0){
+    return `<div class="card">
+      <p class="card-title">Deuda por tarjeta</p>
+      <div class="empty-state" style="padding:12px 0">Aún no hay saldos. Al importar el PDF de un estado de cuenta se lee el saldo y aparece aquí.<br>Para los estados que ya habías importado, súbelos otra vez: desmarca los movimientos duplicados y presiona Importar, solo se guarda el saldo.</div>
+    </div>`;
+  }
+  const num = v => (v === null || v === undefined) ? null : Number(v);
+  const totalDeuda = withSaldo.reduce((s,r) => s + Number(r.latest.saldo_total), 0);
+  const totalPagar = withSaldo.reduce((s,r) => s + (num(r.latest.pago_no_intereses) || 0), 0);
+  const totalMeses = withSaldo.reduce((s,r) => s + (num(r.latest.saldo_meses) || 0), 0);
+  const missing = rows.filter(r => !r.latest);
+  const stale = withSaldo.filter(r => r.dias > 45);
+  const sorted = [...rows].sort((a,b) => (Number(b.latest?.saldo_total)||-1) - (Number(a.latest?.saldo_total)||-1));
+  return `
+    <div class="card">
+      <p class="card-title">Deuda por tarjeta <span class="small-muted">(saldo al corte del último estado de cuenta importado)</span></p>
+      <div class="summary-row" style="margin-bottom:14px">
+        <div class="card stat"><div class="num spend" style="font-size:24px">${fmtMoney(totalDeuda)}</div><div class="label">Deuda total (${withSaldo.length} tarjeta${withSaldo.length===1?'':'s'})</div></div>
+        <div class="card stat"><div class="num" style="font-size:22px">${fmtMoney(totalPagar)}</div><div class="label">Pago para no generar intereses</div></div>
+        <div class="card stat"><div class="num" style="font-size:22px">${fmtMoney(totalMeses)}</div><div class="label">Pendiente a meses (MSI)</div></div>
+      </div>
+      <table>
+        <thead><tr><th>Tarjeta</th><th>Corte</th><th style="text-align:right">Pago p/ no generar intereses</th><th style="text-align:right">Pendiente a meses</th><th style="text-align:right">Deuda total</th></tr></thead>
+        <tbody>
+          ${sorted.map(r => r.latest ? `<tr>
+            <td><span class="card-pill">${r.card.nombre}</span></td>
+            <td>${r.latest.fecha_corte}${r.dias > 45 ? ` <span class="small-muted" style="color:var(--alert)">(hace ${r.dias} días)</span>` : ''}${r.latest.fecha_limite ? `<div class="small-muted">pagar antes del ${r.latest.fecha_limite}</div>` : ''}</td>
+            <td class="amt-cell">${num(r.latest.pago_no_intereses)!==null ? fmtMoney(num(r.latest.pago_no_intereses)) : '—'}</td>
+            <td class="amt-cell">${num(r.latest.saldo_meses)!==null ? fmtMoney(num(r.latest.saldo_meses)) : '—'}</td>
+            <td class="amt-cell"><strong>${fmtMoney(Number(r.latest.saldo_total))}</strong></td>
+          </tr>` : `<tr style="opacity:0.6">
+            <td><span class="card-pill">${r.card.nombre}</span></td>
+            <td colspan="4" class="small-muted">Sin estado de cuenta importado — no cuenta en el total</td>
+          </tr>`).join('')}
+        </tbody>
+      </table>
+      <p class="small-muted" style="margin:10px 0 0">Es el saldo que marcó cada estado de cuenta en su fecha de corte: no incluye pagos ni compras hechos después.${stale.length ? ` <span style="color:var(--alert)">${stale.length} estado${stale.length===1?'':'s'} con más de 45 días — importa el más reciente para que la cifra sea actual.</span>` : ''}${missing.length ? ` Faltan ${missing.length} tarjeta${missing.length===1?'':'s'} por importar.` : ''}</p>
+    </div>`;
+}
+
 function renderDashboard(){
   const el = document.getElementById('viewDashboard');
   const monthTxAll = state.transactions.filter(t=>monthKey(t.fecha)===state.currentMonth);
@@ -1195,7 +1335,7 @@ function renderDashboard(){
     </div>` : '';
 
   if(monthTxAll.length===0){
-    el.innerHTML = `<div class="card"><div class="empty-state">Sin movimientos en ${monthLabel(state.currentMonth)} todavía.<br>Ve a <strong>Importar</strong> o agrega uno manual en <strong>Movimientos</strong>.</div></div>`;
+    el.innerHTML = renderDebtCard() + `<div class="card"><div class="empty-state">Sin movimientos en ${monthLabel(state.currentMonth)} todavía.<br>Ve a <strong>Importar</strong> o agrega uno manual en <strong>Movimientos</strong>.</div></div>`;
     return;
   }
   const installmentsHtml = renderInstallmentsCard();
@@ -1269,6 +1409,7 @@ function renderDashboard(){
       <div class="card stat"><div class="num">${monthTx.length}</div><div class="label">Movimientos categorizados</div></div>
       <div class="card stat"><div class="num" style="font-size:20px">${topCard?topCard[0]:'—'}</div><div class="label">Tarjeta con más gasto ${topCard?'('+fmtMoney(topCard[1])+')':''}</div></div>
     </div>
+    ${renderDebtCard()}
     ${state.cards.length > 0 ? `
     <div class="card">
       <p class="card-title">Tarjetas cargadas — ${monthLabel(state.currentMonth)} ${missingCount>0 ? `<span class="small-muted" style="color:var(--alert)">(${missingCount} pendiente${missingCount===1?'':'s'})</span>` : `<span class="small-muted" style="color:var(--accent)">(todas al día)</span>`}</p>
@@ -1610,6 +1751,11 @@ function renderImport(){
         <span class="small-muted">${state.previewRows.filter(r=>r.include).length} de ${state.previewRows.length} seleccionados · <strong>${fmtMoney(state.previewRows.filter(r=>r.include).reduce((s,r)=>s+(Number(r.monto)||0),0))}</strong>${state.previewRows.filter(needsCard).length ? ` · <span style="color:var(--alert)">${state.previewRows.filter(needsCard).length} sin tarjeta</span>` : ''}${state.previewRows.filter(needsReview).length ? ` · <span style="color:var(--alert)">${state.previewRows.filter(needsReview).length} sin categoría clara (Otro)</span>` : ''}</span>
       </div>
       <p class="hint">El parser de PDF es beta — revisa montos y fechas antes de confirmar. Desmarca lo que no quieras importar.</p>
+      ${state.previewSaldo ? `<div style="border:1px solid var(--accent);background:var(--accent-soft);border-radius:8px;padding:10px 12px;margin-bottom:12px;font-size:13px">
+        <strong>Saldo detectado en este estado de cuenta:</strong> ${fmtMoney(state.previewSaldo.saldoTotal)} al corte del ${state.previewSaldo.fechaCorte}
+        <span class="small-muted">(${state.previewSaldo.pagoNoIntereses!==null ? `pago para no generar intereses ${fmtMoney(state.previewSaldo.pagoNoIntereses)}` : ''}${state.previewSaldo.saldoMeses!==null ? ` · pendiente a meses ${fmtMoney(state.previewSaldo.saldoMeses)}` : ''})</span>
+        <div class="small-muted" style="margin-top:3px">Se guarda al importar, en la tarjeta que elijas, para la sección "Deuda por tarjeta" del Panel. Si todos los movimientos ya estaban importados, desmárcalos y presiona Importar: solo se guarda el saldo.</div>
+      </div>` : ''}
       <div class="form-grid" style="margin-bottom:12px">
         <div><label>Aplicar tarjeta a todas las filas</label>
           <select id="bulkCardSel">
@@ -1769,7 +1915,7 @@ function renderImport(){
     });
     document.getElementById('confirmPreviewBtn').addEventListener('click', confirmPreviewImport);
     document.getElementById('cancelPreviewBtn').addEventListener('click', ()=>{
-      state.previewRows = []; state.previewBank = null; state.pendingNewCards = []; renderImport();
+      state.previewRows = []; state.previewBank = null; state.previewSaldo = null; state.pendingNewCards = []; renderImport();
     });
   }
 
@@ -1818,6 +1964,7 @@ function renderImport(){
     state.previewSortDir = null; // cada import nuevo empieza en orden del PDF/CSV
     state.previewRows = rows;
     state.previewBank = 'CSV manual';
+    state.previewSaldo = null;
     state.pendingNewCards = [];
     if(dupCount > 0) showToast(`${dupCount} posible(s) duplicado(s) detectado(s) y desmarcado(s)`);
     if(skipped > 0) showToast(`${skipped} línea(s) omitida(s) por formato inválido`);

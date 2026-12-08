@@ -74,3 +74,22 @@ alter default privileges in schema gastos grant all on tables to authenticated;
 -- Las tarjetas y categorías por defecto se crean desde la app
 -- la primera vez que inicias sesión, no aquí.
 -- ============================================================
+
+-- Saldo de cada estado de cuenta importado (para la sección "Deuda por tarjeta" del Panel).
+-- saldo_total = saldo deudor total al corte (incluye lo pendiente a meses).
+create table if not exists gastos.estado_cuenta_saldo (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  tarjeta_id uuid not null references gastos.tarjetas(id) on delete cascade,
+  fecha_corte date not null,
+  saldo_total numeric not null,
+  pago_no_intereses numeric,
+  saldo_meses numeric,
+  fecha_limite date,
+  created_at timestamptz not null default now(),
+  unique (tarjeta_id, fecha_corte)
+);
+alter table gastos.estado_cuenta_saldo enable row level security;
+create policy "estado_cuenta_saldo: propios" on gastos.estado_cuenta_saldo
+  for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+grant select, insert, update, delete on gastos.estado_cuenta_saldo to authenticated;
